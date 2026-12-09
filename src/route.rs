@@ -6,7 +6,7 @@ use bytes::Bytes;
 
 use crate::wire::{
     encode_empty_queue_status, encode_heartbeat, encode_want_config, parse_from_radio,
-    parse_to_radio, FromRadioKind, ToRadioKind, NONCE_ONLY_CONFIG,
+    parse_to_radio, FromRadioKind, ToRadioKind, NONCE_ONLY_CONFIG, NONCE_ONLY_NODES,
 };
 
 pub type ClientId = u64;
@@ -53,10 +53,40 @@ pub enum Upstream {
     },
 }
 
+/// Where a handshake stands. Until the firmware sends the first dump frame, live frames
+/// that were already in flight still route as usual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakePhase {
+    Requested,
+    Dumping,
+}
+
 pub struct Handshake {
     pub requester: Option<ClientId>,
     pub nonce: u32,
     pub started: Instant,
+    pub phase: HandshakePhase,
+}
+
+impl Handshake {
+    fn new(requester: Option<ClientId>, nonce: u32, started: Instant) -> Self {
+        Handshake {
+            requester,
+            nonce,
+            started,
+            phase: HandshakePhase::Requested,
+        }
+    }
+
+    fn starts_dump(&self, kind: FromRadioKind) -> bool {
+        match kind {
+            FromRadioKind::MyInfo => self.nonce != NONCE_ONLY_NODES,
+            FromRadioKind::NodeInfo => self.nonce == NONCE_ONLY_NODES,
+            // A dump that ends before it was seen to start still counts as a dump.
+            FromRadioKind::ConfigComplete(n) => n == self.nonce,
+            _ => false,
+        }
+    }
 }
 
 pub struct Config {
@@ -155,11 +185,7 @@ impl State {
         }
         while let Some((id, nonce)) = self.pending.pop_front() {
             if self.clients.contains_key(&id) {
-                self.active = Some(Handshake {
-                    requester: Some(id),
-                    nonce,
-                    started: now,
-                });
+                self.active = Some(Handshake::new(Some(id), nonce, now));
                 out.push(Action::SendUp(encode_want_config(nonce)));
                 return;
             }
@@ -331,11 +357,7 @@ fn upstream_up(state: &mut State, now: Instant, out: &mut Vec<Action>) {
         attempt,
         last_queue_status: None,
     };
-    state.active = Some(Handshake {
-        requester: None,
-        nonce: NONCE_ONLY_CONFIG,
-        started: now,
-    });
+    state.active = Some(Handshake::new(None, NONCE_ONLY_CONFIG, now));
     out.push(Action::SendUp(encode_want_config(NONCE_ONLY_CONFIG)));
     out.push(Action::Log("upstream up".to_string()));
 }
@@ -356,7 +378,17 @@ fn from_upstream(state: &mut State, frame: Bytes, now: Instant, out: &mut Vec<Ac
         return;
     }
 
-    if let Some(hs) = &state.active {
+    if let Some(hs) = &mut state.active {
+        if hs.phase == HandshakePhase::Requested && hs.starts_dump(kind) {
+            hs.phase = HandshakePhase::Dumping;
+        }
+    }
+
+    let dumping = state
+        .active
+        .as_ref()
+        .filter(|hs| hs.phase == HandshakePhase::Dumping);
+    if let Some(hs) = dumping {
         let (requester, nonce) = (hs.requester, hs.nonce);
         let target = requester.filter(|r| state.clients.contains_key(r));
         if let Some(id) = target {
@@ -378,7 +410,7 @@ fn from_upstream(state: &mut State, frame: Bytes, now: Instant, out: &mut Vec<Ac
                 out.push(Action::SendDown(w, frame));
             }
         }
-        FromRadioKind::FanOut => {
+        FromRadioKind::FanOut | FromRadioKind::MyInfo | FromRadioKind::NodeInfo => {
             for (&id, client) in &state.clients {
                 if client.ready {
                     out.push(Action::SendDown(id, frame.clone()));
@@ -613,7 +645,13 @@ mod tests {
         let up = sent_up(&sim.send(3, want(69421)));
         assert_eq!(up, vec![want(69421)]);
 
-        for frame in [from_my_info(), from_config(), from_packet(1), from_xmodem()] {
+        for frame in [
+            from_node_info(),
+            from_my_info(),
+            from_config(),
+            from_packet(1),
+            from_xmodem(),
+        ] {
             let actions = sim.upstream_sends(frame.clone());
             assert_eq!(sent_down(&actions), vec![(3, frame)]);
         }
@@ -628,6 +666,92 @@ mod tests {
         let live = from_packet(9);
         let actions = sim.upstream_sends(live.clone());
         assert_eq!(recipients(&actions), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_live_frame_before_my_info_still_fans_out() {
+        let mut sim = Sim::up();
+        sim.ready_client(1, RW);
+        sim.ready_client(2, RO);
+        sim.connect(3, RO);
+        sim.send(3, want(42));
+        assert_eq!(
+            sim.state.active.as_ref().unwrap().phase,
+            HandshakePhase::Requested
+        );
+
+        let live = from_packet(7);
+        let actions = sim.upstream_sends(live.clone());
+        assert_eq!(recipients(&actions), vec![1, 2]);
+        assert_eq!(
+            sim.state.active.as_ref().unwrap().phase,
+            HandshakePhase::Requested
+        );
+    }
+
+    #[test]
+    fn after_my_info_the_dump_goes_to_the_requester_only() {
+        let mut sim = Sim::up();
+        sim.ready_client(1, RW);
+        sim.connect(3, RO);
+        sim.send(3, want(42));
+
+        let actions = sim.upstream_sends(from_my_info());
+        assert_eq!(sent_down(&actions), vec![(3, from_my_info())]);
+        assert_eq!(
+            sim.state.active.as_ref().unwrap().phase,
+            HandshakePhase::Dumping
+        );
+
+        let actions = sim.upstream_sends(from_packet(7));
+        assert_eq!(recipients(&actions), vec![3]);
+    }
+
+    #[test]
+    fn nonce_69421_switches_on_node_info_and_not_on_my_info() {
+        let mut sim = Sim::up();
+        sim.ready_client(1, RW);
+        sim.connect(3, RO);
+        sim.send(3, want(69421));
+
+        let actions = sim.upstream_sends(from_my_info());
+        assert_eq!(recipients(&actions), vec![1]);
+        assert_eq!(
+            sim.state.active.as_ref().unwrap().phase,
+            HandshakePhase::Requested
+        );
+
+        let actions = sim.upstream_sends(from_node_info());
+        assert_eq!(recipients(&actions), vec![3]);
+        assert_eq!(
+            sim.state.active.as_ref().unwrap().phase,
+            HandshakePhase::Dumping
+        );
+    }
+
+    #[test]
+    fn node_info_does_not_start_a_dump_for_other_nonces() {
+        let mut sim = Sim::up();
+        sim.ready_client(1, RW);
+        sim.connect(3, RO);
+        sim.send(3, want(42));
+        let actions = sim.upstream_sends(from_node_info());
+        assert_eq!(recipients(&actions), vec![1]);
+        assert_eq!(
+            sim.state.active.as_ref().unwrap().phase,
+            HandshakePhase::Requested
+        );
+    }
+
+    #[test]
+    fn config_complete_alone_still_ends_a_handshake() {
+        let mut sim = Sim::up();
+        sim.connect(3, RO);
+        sim.send(3, want(42));
+        let actions = sim.upstream_sends(from_config_complete(42));
+        assert_eq!(recipients(&actions), vec![3]);
+        assert!(sim.state.clients[&3].ready);
+        assert!(sim.state.active.is_none());
     }
 
     #[test]
@@ -678,6 +802,7 @@ mod tests {
         let mut sim = Sim::up();
         sim.connect(1, RO);
         sim.send(1, want(10));
+        sim.upstream_sends(from_my_info());
         let actions = sim.upstream_sends(from_config_complete(11));
         assert_eq!(recipients(&actions), vec![1]);
         assert!(sim.state.active.is_some());

@@ -124,6 +124,7 @@ fn classify_to(payload: &[u8]) -> ToKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FromKind {
     MyInfo,
+    NodeInfo,
     Config,
     Channel,
     Packet(u8),
@@ -136,6 +137,7 @@ fn classify_from(payload: &[u8]) -> FromKind {
     match fields(payload).into_iter().next() {
         Some((2, Val::Bytes(b))) => FromKind::Packet(b[0]),
         Some((3, _)) => FromKind::MyInfo,
+        Some((4, _)) => FromKind::NodeInfo,
         Some((5, _)) => FromKind::Config,
         Some((10, _)) => FromKind::Channel,
         Some((7, Val::Varint(n))) => FromKind::ConfigComplete(n as u32),
@@ -169,6 +171,7 @@ struct Fake {
     addr: SocketAddr,
     received: Arc<Mutex<Vec<ToKind>>>,
     live: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+    race: Arc<Mutex<Option<Vec<u8>>>>,
     connections: Arc<AtomicUsize>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
@@ -180,12 +183,14 @@ impl Fake {
             addr: listener.local_addr().unwrap(),
             received: Arc::default(),
             live: Arc::default(),
+            race: Arc::default(),
             connections: Arc::default(),
             tasks: Arc::default(),
         };
-        let (received, live, connections, tasks) = (
+        let (received, live, race, connections, tasks) = (
             fake.received.clone(),
             fake.live.clone(),
+            fake.race.clone(),
             fake.connections.clone(),
             fake.tasks.clone(),
         );
@@ -195,7 +200,7 @@ impl Fake {
                 connections.fetch_add(1, Ordering::SeqCst);
                 let (tx, rx) = mpsc::unbounded_channel();
                 *live.lock().unwrap() = Some(tx);
-                let conn = tokio::spawn(fake_conn(stream, rx, received.clone()));
+                let conn = tokio::spawn(fake_conn(stream, rx, received.clone(), race.clone()));
                 tasks.lock().unwrap().push(conn);
             }
         });
@@ -238,6 +243,7 @@ async fn fake_conn(
     stream: TcpStream,
     mut live: mpsc::UnboundedReceiver<Vec<u8>>,
     received: Arc<Mutex<Vec<ToKind>>>,
+    race: Arc<Mutex<Option<Vec<u8>>>>,
 ) {
     let (mut read, mut write) = stream.into_split();
     let mut buf = Vec::new();
@@ -254,12 +260,21 @@ async fn fake_conn(
                     let kind = classify_to(&payload);
                     received.lock().unwrap().push(kind.clone());
                     let replies: Vec<Vec<u8>> = match kind {
-                        ToKind::WantConfig(n) => vec![
-                            bytes_field(3, &[1]),
-                            bytes_field(5, &[1]),
-                            bytes_field(10, &[1]),
-                            varint_field(7, u64::from(n)),
-                        ],
+                        ToKind::WantConfig(n) => {
+                            // A live frame the firmware queued before it saw the want_config.
+                            let mut out: Vec<Vec<u8>> = race.lock().unwrap().take().into_iter().collect();
+                            if n == 69421 {
+                                out.push(bytes_field(4, &[1]));
+                            } else {
+                                out.extend([
+                                    bytes_field(3, &[1]),
+                                    bytes_field(5, &[1]),
+                                    bytes_field(10, &[1]),
+                                ]);
+                            }
+                            out.push(varint_field(7, u64::from(n)));
+                            out
+                        }
                         ToKind::Heartbeat(nonce) if nonce != 1 => {
                             vec![bytes_field(11, &varint_field(2, 10))]
                         }
@@ -449,6 +464,9 @@ async fn setup(extra: &[&str]) -> (Fake, Proxy) {
 }
 
 fn full_dump(nonce: u32) -> Vec<FromKind> {
+    if nonce == 69421 {
+        return vec![FromKind::NodeInfo, FromKind::ConfigComplete(nonce)];
+    }
     vec![
         FromKind::MyInfo,
         FromKind::Config,
@@ -496,6 +514,22 @@ async fn ro_handshake_does_not_disturb_a_streaming_rw_client() {
     );
     assert!(!eof);
     assert_eq!(fake.connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_live_frame_sent_before_my_info_reaches_ready_clients_and_not_the_requester() {
+    let (fake, proxy) = setup(&[]).await;
+    let mut rw = Raw::connect(proxy.rw).await;
+    assert_eq!(rw.handshake(1).await, full_dump(1));
+    let mut ro = Raw::connect(proxy.ro).await;
+
+    *fake.race.lock().unwrap() = Some(from_packet(77));
+    assert_eq!(ro.handshake(5).await, full_dump(5));
+
+    rw.expect(FromKind::Packet(77)).await;
+    let (rest, eof) = rw.drain().await;
+    assert_eq!(rest, vec![], "RW saw the RO dump");
+    assert!(!eof);
 }
 
 #[tokio::test]

@@ -1,6 +1,7 @@
 use bytes::{BufMut, Bytes, BytesMut};
 
 pub const NONCE_ONLY_CONFIG: u32 = 69420;
+pub const NONCE_ONLY_NODES: u32 = 69421;
 
 const TO_PACKET: u32 = 1;
 const TO_WANT_CONFIG_ID: u32 = 3;
@@ -9,6 +10,8 @@ const TO_XMODEM: u32 = 5;
 const TO_MQTT_PROXY: u32 = 6;
 const TO_HEARTBEAT: u32 = 7;
 
+const FROM_MY_INFO: u32 = 3;
+const FROM_NODE_INFO: u32 = 4;
 const FROM_CONFIG_COMPLETE_ID: u32 = 7;
 const FROM_QUEUE_STATUS: u32 = 11;
 const FROM_XMODEM: u32 = 12;
@@ -32,8 +35,15 @@ pub enum ToRadioKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FromRadioKind {
     ConfigComplete(u32),
-    QueueStatus { mesh_packet_id: u32 },
+    QueueStatus {
+        mesh_packet_id: u32,
+    },
     WriterOnly,
+    /// FromRadio.my_info: the firmware sends it only at the start of a normal handshake.
+    MyInfo,
+    /// FromRadio.node_info: also sent for live NodeDB updates, so it marks a dump start
+    /// only for nonce 69421.
+    NodeInfo,
     FanOut,
 }
 
@@ -164,6 +174,8 @@ pub fn parse_from_radio(buf: &[u8]) -> FromRadioKind {
             (FROM_CONFIG_COMPLETE_ID, Value::Varint(n)) => {
                 return FromRadioKind::ConfigComplete(n as u32)
             }
+            (FROM_MY_INFO, Value::Len(_)) => return FromRadioKind::MyInfo,
+            (FROM_NODE_INFO, Value::Len(_)) => return FromRadioKind::NodeInfo,
             (FROM_QUEUE_STATUS, Value::Len(inner)) => {
                 return FromRadioKind::QueueStatus {
                     mesh_packet_id: varint_field(inner, QUEUE_STATUS_MESH_PACKET_ID),
@@ -250,6 +262,10 @@ pub mod fixtures {
 
     pub fn from_my_info() -> Bytes {
         ld(3, &[1]).into()
+    }
+
+    pub fn from_node_info() -> Bytes {
+        ld(4, &[1]).into()
     }
 
     pub fn from_config() -> Bytes {
@@ -371,7 +387,13 @@ mod tests {
                 FromRadioKind::WriterOnly,
             ),
             ("packet", ld(2, &[1]), FromRadioKind::FanOut),
-            ("my_info", ld(3, &[1]), FromRadioKind::FanOut),
+            ("my_info", ld(3, &[1]), FromRadioKind::MyInfo),
+            ("node_info", ld(4, &[1]), FromRadioKind::NodeInfo),
+            (
+                "my_info as varint is fan out",
+                vf(3, 1),
+                FromRadioKind::FanOut,
+            ),
             ("config", ld(5, &[1]), FromRadioKind::FanOut),
             ("empty", vec![], FromRadioKind::FanOut),
             ("malformed", vec![0xff], FromRadioKind::FanOut),
