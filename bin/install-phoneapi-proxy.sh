@@ -80,7 +80,7 @@ need_cmd() { command -v "$1" >/dev/null 2>&1 || die "required command not found:
 sudo_run() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
     log "DRY-RUN: $*"
-  elif [[ "$(id -u)" -eq 0 ]]; then
+  elif [[ "$(id -u)" -eq 0 || -w "$(dirname "$BIN_PATH")" && -w "$(dirname "$UNIT_PATH")" ]]; then
     "$@"
   else
     sudo "$@"
