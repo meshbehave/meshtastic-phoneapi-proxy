@@ -748,3 +748,18 @@ async fn proxy_exits_non_zero_when_a_port_is_taken() {
         .unwrap();
     assert!(!status.success());
 }
+
+#[test]
+fn help_and_version_exit_zero_without_binding() {
+    for (flag, needle) in [("--help", "usage:"), ("-V", "phoneapi-proxy 0.1.0")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_phoneapi-proxy"))
+            .arg(flag)
+            .output()
+            .expect("run phoneapi-proxy");
+        assert!(out.status.success(), "{flag}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(needle),
+            "{flag}"
+        );
+    }
+}
