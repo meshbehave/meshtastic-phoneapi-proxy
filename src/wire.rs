@@ -214,10 +214,10 @@ pub fn encode_empty_queue_status() -> Bytes {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod fixtures {
     use super::*;
 
-    fn ld(num: u32, inner: &[u8]) -> Vec<u8> {
+    pub fn ld(num: u32, inner: &[u8]) -> Vec<u8> {
         let mut out = BytesMut::new();
         put_varint(&mut out, u64::from(num << 3 | 2));
         put_varint(&mut out, inner.len() as u64);
@@ -225,12 +225,62 @@ mod tests {
         out.to_vec()
     }
 
-    fn vf(num: u32, v: u64) -> Vec<u8> {
+    pub fn vf(num: u32, v: u64) -> Vec<u8> {
         let mut out = BytesMut::new();
         put_varint(&mut out, u64::from(num << 3));
         put_varint(&mut out, v);
         out.to_vec()
     }
+
+    pub fn to_packet() -> Bytes {
+        ld(1, &[0x08, 0x01]).into()
+    }
+
+    pub fn to_xmodem() -> Bytes {
+        ld(5, &[1]).into()
+    }
+
+    pub fn to_disconnect() -> Bytes {
+        vf(4, 1).into()
+    }
+
+    pub fn from_packet(tag: u8) -> Bytes {
+        ld(2, &[tag]).into()
+    }
+
+    pub fn from_my_info() -> Bytes {
+        ld(3, &[1]).into()
+    }
+
+    pub fn from_config() -> Bytes {
+        ld(5, &[1]).into()
+    }
+
+    pub fn from_config_complete(nonce: u32) -> Bytes {
+        vf(7, u64::from(nonce)).into()
+    }
+
+    pub fn from_queue_status(mesh_packet_id: u32) -> Bytes {
+        ld(11, &vf(4, u64::from(mesh_packet_id))).into()
+    }
+
+    pub fn from_xmodem() -> Bytes {
+        ld(12, &[1]).into()
+    }
+
+    pub fn from_mqtt_proxy() -> Bytes {
+        ld(14, &[1]).into()
+    }
+
+    pub fn from_client_notification() -> Bytes {
+        ld(16, &[1]).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::{ld, vf};
+    use super::*;
 
     fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
         parts.concat()
