@@ -1,0 +1,18 @@
+[package]
+name = "phoneapi-proxy"
+version = "0.1.0"
+edition = "2021"
+description = "Read-write and read-only TCP proxy for the meshtasticd PhoneAPI"
+license = "MIT"
+publish = false
+
+[dependencies]
+bytes = "1"
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros", "signal"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
