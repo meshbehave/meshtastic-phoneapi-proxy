@@ -1,0 +1,18 @@
+[Unit]
+Description=Meshtastic PhoneAPI proxy (4403 read-write, 4404 read-only)
+Wants=network-online.target meshtasticd.service
+After=network-online.target meshtasticd.service
+
+[Service]
+ExecStart=/usr/local/bin/phoneapi-proxy --upstream 127.0.0.1:14403 --rw 0.0.0.0:4403 --ro 0.0.0.0:4404
+Restart=always
+RestartSec=2
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target
