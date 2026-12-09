@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -172,6 +172,7 @@ struct Fake {
     received: Arc<Mutex<Vec<ToKind>>>,
     live: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
     race: Arc<Mutex<Option<Vec<u8>>>>,
+    silent: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
@@ -184,13 +185,15 @@ impl Fake {
             received: Arc::default(),
             live: Arc::default(),
             race: Arc::default(),
+            silent: Arc::default(),
             connections: Arc::default(),
             tasks: Arc::default(),
         };
-        let (received, live, race, connections, tasks) = (
+        let (received, live, race, silent, connections, tasks) = (
             fake.received.clone(),
             fake.live.clone(),
             fake.race.clone(),
+            fake.silent.clone(),
             fake.connections.clone(),
             fake.tasks.clone(),
         );
@@ -200,7 +203,13 @@ impl Fake {
                 connections.fetch_add(1, Ordering::SeqCst);
                 let (tx, rx) = mpsc::unbounded_channel();
                 *live.lock().unwrap() = Some(tx);
-                let conn = tokio::spawn(fake_conn(stream, rx, received.clone(), race.clone()));
+                let conn = tokio::spawn(fake_conn(
+                    stream,
+                    rx,
+                    received.clone(),
+                    race.clone(),
+                    silent.clone(),
+                ));
                 tasks.lock().unwrap().push(conn);
             }
         });
@@ -244,6 +253,7 @@ async fn fake_conn(
     mut live: mpsc::UnboundedReceiver<Vec<u8>>,
     received: Arc<Mutex<Vec<ToKind>>>,
     race: Arc<Mutex<Option<Vec<u8>>>>,
+    silent: Arc<AtomicBool>,
 ) {
     let (mut read, mut write) = stream.into_split();
     let mut buf = Vec::new();
@@ -280,6 +290,9 @@ async fn fake_conn(
                         }
                         _ => vec![],
                     };
+                    if silent.load(Ordering::SeqCst) {
+                        continue;
+                    }
                     let bytes: Vec<u8> = replies.iter().flat_map(|p| frame(p)).collect();
                     if write.write_all(&bytes).await.is_err() {
                         return;
@@ -287,6 +300,9 @@ async fn fake_conn(
                 }
             }
             Some(payload) = live.recv() => {
+                if silent.load(Ordering::SeqCst) {
+                    continue;
+                }
                 if write.write_all(&frame(&payload)).await.is_err() {
                     return;
                 }
@@ -666,6 +682,40 @@ async fn killing_the_upstream_closes_every_client_and_the_proxy_reconnects() {
     assert_eq!(rw.handshake(3).await, full_dump(3));
     revived.inject(from_packet(4));
     rw.expect(FromKind::Packet(4)).await;
+}
+
+#[tokio::test]
+async fn a_silent_upstream_closes_every_client_and_the_proxy_reconnects() {
+    // The upstream goes quiet after three heartbeat intervals (3 s here).
+    let (fake, proxy) = setup(&[
+        "--upstream-heartbeat-secs",
+        "1",
+        "--idle-timeout-secs",
+        "60",
+    ])
+    .await;
+    let mut rw = Raw::connect(proxy.rw).await;
+    let mut ro = Raw::connect(proxy.ro).await;
+    rw.handshake(1).await;
+    ro.handshake(2).await;
+
+    fake.silent.store(true, Ordering::SeqCst);
+    let (rw_eof, ro_eof) = (
+        rw.expect_eof(Duration::from_secs(15)),
+        ro.expect_eof(Duration::from_secs(15)),
+    );
+    tokio::join!(rw_eof, ro_eof);
+    proxy.wait_log("upstream silent").await;
+
+    fake.silent.store(false, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while fake.connections.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline, "proxy never reconnected");
+        sleep(Duration::from_millis(50)).await;
+    }
+    sleep(QUIET).await;
+    let mut rw = Raw::connect(proxy.rw).await;
+    assert_eq!(rw.handshake(3).await, full_dump(3));
 }
 
 #[tokio::test]

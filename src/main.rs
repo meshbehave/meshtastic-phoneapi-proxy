@@ -363,6 +363,7 @@ async fn main() -> ExitCode {
         ^ u64::from(std::process::id());
     let cfg = Config {
         idle_timeout: args.idle_timeout,
+        upstream_silence: args.upstream_heartbeat * 3,
         max_ro: args.max_ro,
     };
     let mut shell = Shell {

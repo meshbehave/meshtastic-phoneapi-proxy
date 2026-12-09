@@ -48,6 +48,7 @@ pub enum Upstream {
     },
     Up {
         since: Instant,
+        last_frame: Instant,
         attempt: u32,
         last_queue_status: Option<Bytes>,
     },
@@ -91,6 +92,8 @@ impl Handshake {
 
 pub struct Config {
     pub idle_timeout: Duration,
+    /// Close the upstream when no frame at all arrived for this long.
+    pub upstream_silence: Duration,
     pub max_ro: usize,
 }
 
@@ -354,6 +357,7 @@ fn upstream_up(state: &mut State, now: Instant, out: &mut Vec<Action>) {
     };
     state.upstream = Upstream::Up {
         since: now,
+        last_frame: now,
         attempt,
         last_queue_status: None,
     };
@@ -363,6 +367,9 @@ fn upstream_up(state: &mut State, now: Instant, out: &mut Vec<Action>) {
 }
 
 fn from_upstream(state: &mut State, frame: Bytes, now: Instant, out: &mut Vec<Action>) {
+    if let Upstream::Up { last_frame, .. } = &mut state.upstream {
+        *last_frame = now;
+    }
     let kind = parse_from_radio(&frame);
     if let FromRadioKind::QueueStatus { mesh_packet_id } = kind {
         if mesh_packet_id == 0 {
@@ -439,6 +446,16 @@ fn tick(state: &mut State, now: Instant, out: &mut Vec<Action>) {
             out.push(Action::Log(format!("idle, closed {peer}")));
         }
     }
+    if let Upstream::Up { last_frame, .. } = state.upstream {
+        if now.duration_since(last_frame) > state.cfg.upstream_silence {
+            out.push(Action::Log(format!(
+                "upstream silent for over {}s",
+                state.cfg.upstream_silence.as_secs()
+            )));
+            state.lose_upstream(now, out);
+            return;
+        }
+    }
     let timed_out = state
         .active
         .as_ref()
@@ -458,6 +475,7 @@ mod tests {
     const RW: PortKind = PortKind::Rw;
     const RO: PortKind = PortKind::Ro;
     const IDLE: Duration = Duration::from_secs(900);
+    const QUIET_FOREVER: Duration = Duration::from_secs(86_400);
 
     struct Sim {
         state: State,
@@ -473,6 +491,7 @@ mod tests {
             let now = Instant::now();
             let cfg = Config {
                 idle_timeout: IDLE,
+                upstream_silence: QUIET_FOREVER,
                 max_ro: 16,
             };
             Sim {
@@ -1202,6 +1221,49 @@ mod tests {
         assert!(actions.contains(&Action::CloseUpstream));
         assert_eq!(closes(&actions).len(), 2);
         assert!(matches!(sim.state.upstream, Upstream::Down { .. }));
+    }
+
+    #[test]
+    fn a_silent_upstream_is_closed_after_the_limit_and_any_frame_resets_the_clock() {
+        let mut sim = Sim::up();
+        sim.state.cfg.upstream_silence = Duration::from_secs(90);
+        sim.connect(1, RW);
+        sim.connect(2, RO);
+
+        sim.advance(90);
+        sim.send(1, hb(0));
+        sim.send(2, hb(0));
+        let actions = sim.ev(Event::Tick);
+        assert!(!actions.contains(&Action::CloseUpstream));
+        assert!(closes(&actions).is_empty());
+
+        sim.upstream_sends(from_queue_status(0));
+        sim.advance(90);
+        sim.send(1, hb(0));
+        sim.send(2, hb(0));
+        assert!(!sim.ev(Event::Tick).contains(&Action::CloseUpstream));
+
+        sim.advance(1);
+        sim.send(1, hb(0));
+        sim.send(2, hb(0));
+        let actions = sim.ev(Event::Tick);
+        assert!(actions.contains(&Action::CloseUpstream));
+        let mut closed = closes(&actions);
+        closed.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            closed,
+            vec![(1, Reason::UpstreamDown), (2, Reason::UpstreamDown)]
+        );
+        assert!(matches!(sim.state.upstream, Upstream::Down { .. }));
+        assert!(logs(&actions).iter().any(|l| l.contains("upstream silent")));
+    }
+
+    #[test]
+    fn a_silent_upstream_that_is_already_down_is_not_closed_twice() {
+        let mut sim = Sim::down();
+        sim.state.cfg.upstream_silence = Duration::from_secs(1);
+        sim.advance(10);
+        assert!(!sim.ev(Event::Tick).contains(&Action::CloseUpstream));
     }
 
     #[test]
