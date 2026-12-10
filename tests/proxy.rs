@@ -751,7 +751,8 @@ async fn proxy_exits_non_zero_when_a_port_is_taken() {
 
 #[test]
 fn help_and_version_exit_zero_without_binding() {
-    for (flag, needle) in [("--help", "usage:"), ("-V", "phoneapi-proxy 0.1.0")] {
+    let version = format!("phoneapi-proxy {}", env!("CARGO_PKG_VERSION"));
+    for (flag, needle) in [("--help", "usage:"), ("-V", version.as_str())] {
         let out = Command::new(env!("CARGO_BIN_EXE_phoneapi-proxy"))
             .arg(flag)
             .output()
