@@ -422,16 +422,16 @@ fn from_upstream(state: &mut State, frame: Bytes, now: Instant, out: &mut Vec<Ac
             out.push(Action::SendDown(id, frame));
         }
         if kind == FromRadioKind::ConfigComplete(nonce) {
-            if let Some((id, client)) =
-                target.and_then(|id| Some((id, state.clients.get_mut(&id)?)))
-            {
+            if let Some(client) = target.and_then(|id| state.clients.get_mut(&id)) {
                 client.ready = true;
-                if nonce != NONCE_ONLY_CONFIG {
-                    state.replay_window = Some(ReplayWindow {
-                        requester: id,
-                        until: now + REPLAY_WINDOW,
-                    });
-                }
+            }
+            // The firmware replays even when the requester left mid-dump; the
+            // window still claims that replay so it is dropped, not fanned out.
+            if let (Some(id), true) = (requester, nonce != NONCE_ONLY_CONFIG) {
+                state.replay_window = Some(ReplayWindow {
+                    requester: id,
+                    until: now + REPLAY_WINDOW,
+                });
             }
             state.active = None;
             state.start_next_handshake(now, out);
@@ -817,6 +817,20 @@ mod tests {
     fn replay_is_dropped_when_the_requester_has_disconnected() {
         let mut sim = synced_requester(42);
         sim.ev(Event::ClientGone { id: 3 });
+        let actions = sim.upstream_sends(replay_packet());
+        assert!(sent_down(&actions).is_empty());
+    }
+
+    #[test]
+    fn replay_is_dropped_when_the_requester_left_during_the_dump() {
+        let mut sim = Sim::up();
+        sim.ready_client(1, RW);
+        sim.advance(crate::replay::REPLAY_WINDOW.as_secs());
+        sim.connect(3, RO);
+        sim.send(3, want(42));
+        sim.upstream_sends(from_my_info());
+        sim.ev(Event::ClientGone { id: 3 });
+        sim.upstream_sends(from_config_complete(42));
         let actions = sim.upstream_sends(replay_packet());
         assert!(sent_down(&actions).is_empty());
     }
