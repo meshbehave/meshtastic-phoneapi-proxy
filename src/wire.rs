@@ -18,6 +18,19 @@ const FROM_XMODEM: u32 = 12;
 const FROM_MQTT_PROXY: u32 = 14;
 const FROM_CLIENT_NOTIFICATION: u32 = 16;
 
+const FROM_PACKET: u32 = 2;
+
+// MeshPacket field numbers, from mesh.proto (meshtastic_MeshPacket_*_tag in mesh.pb.h).
+const PKT_FROM: u32 = 1;
+const PKT_TO: u32 = 2;
+const PKT_DECODED: u32 = 4;
+const PKT_ID: u32 = 6;
+const PKT_RX_TIME: u32 = 7;
+const PKT_PRIORITY: u32 = 11;
+const PKT_RX_RSSI: u32 = 12;
+const PKT_TRANSPORT_MECHANISM: u32 = 21;
+const DATA_PORTNUM: u32 = 1;
+
 const HEARTBEAT_NONCE: u32 = 1;
 const QUEUE_STATUS_MESH_PACKET_ID: u32 = 4;
 
@@ -51,7 +64,8 @@ pub enum FromRadioKind {
 enum Value<'a> {
     Varint(u64),
     Len(&'a [u8]),
-    Fixed,
+    Fixed32(u32),
+    Fixed64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -96,15 +110,15 @@ impl<'a> Fields<'a> {
             0 => Value::Varint(self.read_varint()?),
             1 => {
                 self.take(8)?;
-                Value::Fixed
+                Value::Fixed64
             }
             2 => {
                 let len = usize::try_from(self.read_varint()?).map_err(|_| Malformed)?;
                 Value::Len(self.take(len)?)
             }
             5 => {
-                self.take(4)?;
-                Value::Fixed
+                let raw = self.take(4)?;
+                Value::Fixed32(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
             }
             _ => return Err(Malformed),
         };
@@ -190,6 +204,58 @@ pub fn parse_from_radio(buf: &[u8]) -> FromRadioKind {
     FromRadioKind::FanOut
 }
 
+/// The MeshPacket fields that tell a firmware replay from live traffic.
+/// An absent field reads as 0, which is also what the firmware's replay leaves unset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PacketHead {
+    pub from: u32,
+    pub to: u32,
+    pub id: u32,
+    pub rx_time: u32,
+    pub rx_rssi: i32,
+    pub priority: u32,
+    pub transport_mechanism: u32,
+    pub portnum: u32,
+}
+
+/// Decodes FromRadio.packet. None when the frame is not a packet or any byte of it is malformed.
+pub fn parse_packet_head(buf: &[u8]) -> Option<PacketHead> {
+    let mut packet = None;
+    for field in fields(buf) {
+        let Field { num, value } = field.ok()?;
+        if let (FROM_PACKET, Value::Len(inner)) = (num, value) {
+            packet = Some(inner);
+        }
+    }
+    let mut head = PacketHead::default();
+    for field in fields(packet?) {
+        let Field { num, value } = field.ok()?;
+        match (num, value) {
+            (PKT_FROM, Value::Fixed32(v)) => head.from = v,
+            (PKT_TO, Value::Fixed32(v)) => head.to = v,
+            (PKT_ID, Value::Fixed32(v)) => head.id = v,
+            (PKT_RX_TIME, Value::Fixed32(v)) => head.rx_time = v,
+            (PKT_PRIORITY, Value::Varint(v)) => head.priority = v as u32,
+            (PKT_RX_RSSI, Value::Varint(v)) => head.rx_rssi = v as u32 as i32,
+            (PKT_TRANSPORT_MECHANISM, Value::Varint(v)) => head.transport_mechanism = v as u32,
+            (PKT_DECODED, Value::Len(data)) => head.portnum = data_portnum(data)?,
+            _ => {}
+        }
+    }
+    Some(head)
+}
+
+fn data_portnum(data: &[u8]) -> Option<u32> {
+    let mut portnum = 0;
+    for field in fields(data) {
+        let Field { num, value } = field.ok()?;
+        if let (DATA_PORTNUM, Value::Varint(v)) = (num, value) {
+            portnum = v as u32;
+        }
+    }
+    Some(portnum)
+}
+
 fn put_varint(out: &mut BytesMut, mut v: u64) {
     while v >= 0x80 {
         out.put_u8((v as u8 & 0x7f) | 0x80);
@@ -256,6 +322,17 @@ pub mod fixtures {
         vf(4, 1).into()
     }
 
+    pub fn fixed32(num: u32, v: u32) -> Vec<u8> {
+        let mut out = BytesMut::new();
+        put_varint(&mut out, u64::from(num << 3 | 5));
+        out.put_u32_le(v);
+        out.to_vec()
+    }
+
+    pub fn from_mesh_packet(packet: &[u8]) -> Bytes {
+        ld(2, packet).into()
+    }
+
     pub fn from_packet(tag: u8) -> Bytes {
         ld(2, &[tag]).into()
     }
@@ -295,7 +372,7 @@ pub mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::{ld, vf};
+    use super::fixtures::{fixed32, from_mesh_packet, ld, vf};
     use super::*;
 
     fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
@@ -444,5 +521,41 @@ mod tests {
         eleven.extend([0xff; 10]);
         eleven.push(0x01);
         assert_eq!(parse_to_radio(&eleven), ToRadioKind::Unknown);
+    }
+
+    #[test]
+    fn packet_head_decodes_the_replay_relevant_fields() {
+        let packet = cat(&[
+            fixed32(1, 0x1122_3344),
+            fixed32(2, 0xffff_ffff),
+            ld(4, &vf(1, 67)),
+            fixed32(6, 7),
+            fixed32(7, 1_700_000_000),
+            vf(11, 10),
+            vf(12, (-80i32) as u32 as u64),
+            vf(21, 1),
+        ]);
+        assert_eq!(
+            parse_packet_head(&from_mesh_packet(&packet)),
+            Some(PacketHead {
+                from: 0x1122_3344,
+                to: 0xffff_ffff,
+                id: 7,
+                rx_time: 1_700_000_000,
+                rx_rssi: -80,
+                priority: 10,
+                transport_mechanism: 1,
+                portnum: 67,
+            })
+        );
+    }
+
+    #[test]
+    fn packet_head_is_none_for_non_packets_and_malformed_bytes() {
+        assert_eq!(parse_packet_head(&fixtures::from_config()), None);
+        assert_eq!(parse_packet_head(&[]), None);
+        assert_eq!(parse_packet_head(&ld(2, &[0xff])), None);
+        assert_eq!(parse_packet_head(&ld(2, &ld(4, &[0xff]))), None);
+        assert_eq!(parse_packet_head(&ld(2, &[0x0d, 1, 2])), None);
     }
 }

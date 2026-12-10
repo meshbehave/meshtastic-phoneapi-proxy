@@ -21,6 +21,9 @@ Behavior worth knowing:
 - Read-only clients cannot transmit. Every `packet` they send is dropped.
 - Both ports answer a downstream heartbeat locally, so a heartbeat never reaches the radio.
   The exception is heartbeat nonce 1 from the read-write client, which the firmware uses to broadcast NodeInfo.
+- After a client's handshake (any `want_config_id` except 69420) meshtasticd replays its position, telemetry and
+  node-status databases to that connection. For 30 s after the `config_complete_id` the proxy sends the packets
+  that match the replay's shape (see `src/replay.rs`) to the requester only. Live packets still go to every ready client.
 - A client that sends no frame for 15 minutes is closed (`--idle-timeout-secs`).
 - The proxy sends its own heartbeat upstream every 30 s. If nothing at all arrives from the upstream for
   3 heartbeat intervals, it closes every client and reconnects with backoff.
@@ -43,8 +46,8 @@ Release binaries for armhf (Raspberry Pi 2 and newer, 32-bit userland) and x86_6
 `deploy/phoneapi-proxy.service` from the same tag. It does not start the service.
 
 ```
-bash install-phoneapi-proxy.sh --tag v0.1.0 --dry-run   # download and verify only
-sudo bash install-phoneapi-proxy.sh --tag v0.1.0 --yes
+bash install-phoneapi-proxy.sh --tag v0.2.0 --dry-run   # download and verify only
+sudo bash install-phoneapi-proxy.sh --tag v0.2.0 --yes
 sudo systemctl enable --now phoneapi-proxy
 ```
 

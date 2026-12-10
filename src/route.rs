@@ -4,9 +4,11 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
+use crate::replay::{is_replay, REPLAY_WINDOW};
 use crate::wire::{
     encode_empty_queue_status, encode_heartbeat, encode_want_config, parse_from_radio,
-    parse_to_radio, FromRadioKind, ToRadioKind, NONCE_ONLY_CONFIG, NONCE_ONLY_NODES,
+    parse_packet_head, parse_to_radio, FromRadioKind, ToRadioKind, NONCE_ONLY_CONFIG,
+    NONCE_ONLY_NODES,
 };
 
 pub type ClientId = u64;
@@ -90,6 +92,13 @@ impl Handshake {
     }
 }
 
+/// After a requester's config_complete the firmware replays its databases to that
+/// connection only; the proxy keeps the replay from reaching the other clients.
+struct ReplayWindow {
+    requester: ClientId,
+    until: Instant,
+}
+
 pub struct Config {
     pub idle_timeout: Duration,
     /// Close the upstream when no frame at all arrived for this long.
@@ -104,6 +113,7 @@ pub struct State {
     pub writer: Option<ClientId>,
     pub active: Option<Handshake>,
     pub pending: VecDeque<(ClientId, u32)>,
+    replay_window: Option<ReplayWindow>,
     rng: u64,
 }
 
@@ -153,6 +163,7 @@ impl State {
             writer: None,
             active: None,
             pending: VecDeque::new(),
+            replay_window: None,
             rng: seed | 1,
         }
     }
@@ -182,6 +193,14 @@ impl State {
         self.pending.retain(|(c, _)| *c != id);
     }
 
+    /// The client a replay packet belongs to, or None for live traffic and any frame that
+    /// cannot be told apart from it.
+    fn replay_requester(&self, frame: &[u8], now: Instant) -> Option<ClientId> {
+        let window = self.replay_window.as_ref().filter(|w| now < w.until)?;
+        let head = parse_packet_head(frame)?;
+        is_replay(&head).then_some(window.requester)
+    }
+
     fn start_next_handshake(&mut self, now: Instant, out: &mut Vec<Action>) {
         if self.active.is_some() || !self.is_up() {
             return;
@@ -206,6 +225,7 @@ impl State {
         }
         self.writer = None;
         self.active = None;
+        self.replay_window = None;
         self.pending.clear();
         let delay = self.backoff(attempt);
         self.upstream = Upstream::Down {
@@ -402,13 +422,30 @@ fn from_upstream(state: &mut State, frame: Bytes, now: Instant, out: &mut Vec<Ac
             out.push(Action::SendDown(id, frame));
         }
         if kind == FromRadioKind::ConfigComplete(nonce) {
-            if let Some(client) = target.and_then(|id| state.clients.get_mut(&id)) {
+            if let Some((id, client)) =
+                target.and_then(|id| Some((id, state.clients.get_mut(&id)?)))
+            {
                 client.ready = true;
+                if nonce != NONCE_ONLY_CONFIG {
+                    state.replay_window = Some(ReplayWindow {
+                        requester: id,
+                        until: now + REPLAY_WINDOW,
+                    });
+                }
             }
             state.active = None;
             state.start_next_handshake(now, out);
         }
         return;
+    }
+
+    if kind == FromRadioKind::FanOut {
+        if let Some(requester) = state.replay_requester(&frame, now) {
+            if state.clients.contains_key(&requester) {
+                out.push(Action::SendDown(requester, frame));
+            }
+            return;
+        }
     }
 
     match kind {
@@ -685,6 +722,121 @@ mod tests {
         let live = from_packet(9);
         let actions = sim.upstream_sends(live.clone());
         assert_eq!(recipients(&actions), vec![1, 2, 3]);
+    }
+
+    const NODE: u32 = 0x1122_3344;
+    const HEARD: u32 = 1_700_000_000;
+
+    fn mesh_packet(portnum: u32, id: u32, rx_time: Option<u32>) -> Bytes {
+        let mut fields = vec![
+            fixed32(1, NODE),
+            fixed32(2, 0xffff_ffff),
+            ld(4, &vf(1, u64::from(portnum))),
+            fixed32(6, id),
+            vf(11, 10),
+            vf(21, 1),
+        ];
+        fields.extend(rx_time.map(|t| fixed32(7, t)));
+        from_mesh_packet(&fields.concat())
+    }
+
+    fn replay_packet() -> Bytes {
+        mesh_packet(
+            3,
+            crate::replay::replay_packet_id(NODE, HEARD, 3),
+            Some(HEARD),
+        )
+    }
+
+    fn live_packet() -> Bytes {
+        mesh_packet(3, 0x0bad_cafe, Some(HEARD))
+    }
+
+    /// Clients 1 (RW) and 2 (RO) are ready; client 3 has just finished a handshake with `nonce`.
+    fn synced_requester(nonce: u32) -> Sim {
+        let mut sim = Sim::up();
+        sim.ready_client(1, RW);
+        sim.ready_client(2, RO);
+        sim.advance(crate::replay::REPLAY_WINDOW.as_secs());
+        sim.connect(3, RO);
+        sim.send(3, want(nonce));
+        sim.upstream_sends(from_my_info());
+        sim.upstream_sends(from_config_complete(nonce));
+        assert!(sim.state.clients[&3].ready);
+        sim
+    }
+
+    #[test]
+    fn replay_after_config_complete_goes_only_to_the_requester() {
+        let mut sim = synced_requester(42);
+        let replay = replay_packet();
+        let actions = sim.upstream_sends(replay.clone());
+        assert_eq!(sent_down(&actions), vec![(3, replay)]);
+    }
+
+    #[test]
+    fn replay_after_a_nodes_only_handshake_also_goes_to_the_requester_only() {
+        let mut sim = synced_requester(69421);
+        let actions = sim.upstream_sends(replay_packet());
+        assert_eq!(recipients(&actions), vec![3]);
+    }
+
+    #[test]
+    fn a_live_packet_inside_the_window_still_fans_out() {
+        let mut sim = synced_requester(42);
+        let live = live_packet();
+        let actions = sim.upstream_sends(live.clone());
+        assert_eq!(recipients(&actions), vec![1, 2, 3]);
+        let undecodable = from_packet(9);
+        let actions = sim.upstream_sends(undecodable);
+        assert_eq!(recipients(&actions), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn replay_shaped_packets_fan_out_once_the_window_has_expired() {
+        let mut sim = synced_requester(42);
+        sim.advance(29);
+        assert_eq!(recipients(&sim.upstream_sends(replay_packet())), vec![3]);
+        sim.advance(1);
+        assert_eq!(
+            recipients(&sim.upstream_sends(replay_packet())),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn the_config_only_nonce_opens_no_window() {
+        let mut sim = synced_requester(69420);
+        assert_eq!(
+            recipients(&sim.upstream_sends(replay_packet())),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn replay_is_dropped_when_the_requester_has_disconnected() {
+        let mut sim = synced_requester(42);
+        sim.ev(Event::ClientGone { id: 3 });
+        let actions = sim.upstream_sends(replay_packet());
+        assert!(sent_down(&actions).is_empty());
+    }
+
+    #[test]
+    fn a_new_sync_replaces_the_window() {
+        let mut sim = synced_requester(42);
+        sim.send(2, want(43));
+        sim.upstream_sends(from_my_info());
+        sim.upstream_sends(from_config_complete(43));
+        assert_eq!(recipients(&sim.upstream_sends(replay_packet())), vec![2]);
+    }
+
+    #[test]
+    fn replay_without_rx_time_is_recognised_by_its_shape() {
+        let mut sim = synced_requester(42);
+        let shaped = mesh_packet(67, 5, None);
+        assert_eq!(recipients(&sim.upstream_sends(shaped)), vec![3]);
+        let live = from_mesh_packet(&[fixed32(1, NODE), vf(12, (-90i32) as u32 as u64)].concat());
+        assert_eq!(recipients(&sim.upstream_sends(live)), vec![1, 2, 3]);
     }
 
     #[test]
